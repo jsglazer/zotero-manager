@@ -12,7 +12,7 @@ An Obsidian plugin for querying and importing bibliographic information, PDF ann
 - **Import annotations** — pull PDF highlights, underlines, notes, and image annotations from Zotero directly into Obsidian
 - **Import notes** — import Zotero text notes (including embedded annotation links) as Obsidian files
 - **Cite key autocomplete** — type `@` in any note to trigger fuzzy-search autocomplete over your entire Zotero library
-- **Create Zotero link** — turn the citation under your cursor into a clickable **Open in Zotero** link
+- **Create Zotero link** — pick an item and insert a clickable **Open in Zotero** link at the cursor
 - **Data explorer** — sidebar view to inspect the full data object available to your templates
 - **Connection status** — live Linked / Not Linked indicator in settings
 - **Web API fallback** — when Zotero isn't running, commands search your library through the Zotero Web API instead
@@ -149,7 +149,7 @@ Leaving a field blank reverts it to its default.
 | **Insert notes into current document** | Inserts Zotero notes + annotations inline at cursor |
 | **Open data explorer** | Opens sidebar with the full template data object for a selected item |
 | **Refresh cite key cache** | Forces a refresh of the cite key list used for autocomplete |
-| **Create Zotero link** | Inserts an **Open in Zotero** link after the citation under the cursor (or selection), opening that item directly in Zotero |
+| **Create Zotero link** | Opens Zotero picker; inserts an **Open in Zotero** link at the cursor that opens the item's PDF, or selects the item if it has none |
 
 ---
 
@@ -210,7 +210,7 @@ WHERE contains(citekeys, "smith2020") AND contains(citekeys, "jones2021")
 
 Type `@` in any note to open a fuzzy-search suggestion list over your Zotero library. Select an entry to insert using the configured **Insertion template** (default: `[[{{citekey}}]]`).
 
-The cache refreshes automatically every 60 seconds while Zotero is running, or on demand with **Refresh cite key cache**.
+Cite keys are loaded the first time you use autocomplete. Run **Refresh cite key cache** to pick up items added to Zotero since then.
 
 ---
 
