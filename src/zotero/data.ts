@@ -123,7 +123,8 @@ export interface ZoteroItem {
 	tags?: ZoteroTag[];
 	notes?: ZoteroNote[];
 	attachments?: ZoteroAttachment[];
-	relations?: string[] | Record<string, unknown>;
+	/** URIs as received; replaced by the related items during enrichment. */
+	relations?: string[] | Record<string, unknown> | ZoteroItem[];
 	// computed / enriched fields added in place
 	authors?: CSLName[];
 	authorString?: string;

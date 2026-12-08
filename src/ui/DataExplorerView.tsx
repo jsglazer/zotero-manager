@@ -58,8 +58,8 @@ function DataExplorerApp({ plugin }: { plugin: ZoteroManager }) {
 		setError(null);
 		try {
 			const { dataExplorerPrompt } = await import('../export/export');
-			const result = await dataExplorerPrompt(plugin.app, plugin.settings);
-			setData(result);
+			const connection = await plugin.connect();
+			if (connection) setData(await dataExplorerPrompt(plugin.app, connection));
 		} catch (e) {
 			setError((e as Error).message);
 		}

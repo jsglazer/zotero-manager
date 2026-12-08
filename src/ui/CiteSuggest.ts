@@ -9,13 +9,14 @@ import {
 } from 'obsidian';
 import Fuse from 'fuse.js';
 import { CiteKeyExport, ZoteroManagerSettings } from '../types';
-import { getAllCiteKeysForSuggest } from '../zotero/cayw';
+import { getAllCiteKeys } from '../zotero/jsonRPC';
 import { renderTemplate } from '../export/template.env';
 
 export class CiteSuggest extends EditorSuggest<CiteKeyExport> {
 	private settings: ZoteroManagerSettings;
 	private fuse: Fuse<CiteKeyExport>;
 	private keys: CiteKeyExport[] = [];
+	private retryAfter = 0;
 
 	constructor(app: App, settings: ZoteroManagerSettings) {
 		super(app);
@@ -32,7 +33,7 @@ export class CiteSuggest extends EditorSuggest<CiteKeyExport> {
 
 	async refreshKeys(force = false) {
 		const db = { database: this.settings.database, port: this.settings.port };
-		this.keys = await getAllCiteKeysForSuggest(db, force);
+		this.keys = await getAllCiteKeys(db, force);
 		this.fuse.setCollection(this.keys);
 	}
 
@@ -53,7 +54,11 @@ export class CiteSuggest extends EditorSuggest<CiteKeyExport> {
 	}
 
 	async getSuggestions(ctx: EditorSuggestContext): Promise<CiteKeyExport[]> {
-		if (!this.keys.length) await this.refreshKeys();
+		// With Zotero closed there are no keys to load; don't probe on every keystroke
+		if (!this.keys.length && Date.now() >= this.retryAfter) {
+			await this.refreshKeys();
+			if (!this.keys.length) this.retryAfter = Date.now() + 5_000;
+		}
 		if (!ctx.query) return this.keys.slice(0, 10);
 		return this.fuse
 			.search(ctx.query)

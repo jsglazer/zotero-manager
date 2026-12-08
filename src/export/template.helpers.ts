@@ -5,38 +5,20 @@ import { ExportToMarkdownParams } from '../types';
 
 // ── Export-date tracking ──────────────────────────────────────────────────────
 
-const EXPORT_DATE_MARKER = '%%%ZOTERO_EXPORT_DATE%%%';
+// Written as an Obsidian comment so it stays hidden in reading view. The second
+// form is what versions before 1.1.19 wrote.
+const EXPORT_DATE_RE = /%%ZOTERO_EXPORT_DATE (\S+)%%|%%%ZOTERO_EXPORT_DATE%%%(.+)/;
 
 export function appendExportDate(content: string): string {
-	return `${content}\n${EXPORT_DATE_MARKER}${moment().toISOString()}`;
+	return `${content}\n%%ZOTERO_EXPORT_DATE ${moment().toISOString()}%%`;
 }
 
 export function getLastExport(content: string): Moment {
-	const match = content.match(new RegExp(`${EXPORT_DATE_MARKER}(.+)`));
-	return match ? moment(match[1].trim()) : moment(0);
-}
-
-// ── Annotation section preservation ──────────────────────────────────────────
-
-const ANNOT_START = '%%%ZOTERO_ANNOTATIONS_START%%%';
-const ANNOT_END = '%%%ZOTERO_ANNOTATIONS_END%%%';
-
-export function wrapAnnotationTemplate(content: string): string {
-	return `${ANNOT_START}\n${content}\n${ANNOT_END}`;
-}
-
-export function getExistingAnnotations(content: string): string {
-	const start = content.indexOf(ANNOT_START);
-	const end = content.indexOf(ANNOT_END);
-	if (start === -1 || end === -1) return '';
-	return content.slice(start + ANNOT_START.length, end).trim();
+	const match = content.match(EXPORT_DATE_RE);
+	return match ? moment((match[1] ?? match[2]).trim()) : moment(0);
 }
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
-
-export function removeStartingSlash(p: string): string {
-	return p.startsWith('/') ? p.slice(1) : p;
-}
 
 export function replaceIllegalChars(str: string): string {
 	return str
@@ -46,12 +28,17 @@ export function replaceIllegalChars(str: string): string {
 		.trim();
 }
 
+// Turns a rendered path template into a relative path that cannot leave its base
+// folder: absolute prefixes and `.`/`..` segments are dropped. Backslashes count as
+// separators because normalizePath() converts them later. Segments are filtered last,
+// since removing illegal characters can itself produce `..` (from `..?`, say).
+// Returns '' if nothing is left.
 export function sanitizeFilePath(filePath: string): string {
-	const parsed = path.parse(filePath);
-	return path.join(
-		replaceIllegalChars(parsed.dir),
-		`${replaceIllegalChars(parsed.name)}${parsed.ext}`,
-	);
+	const parsed = path.parse(filePath.replace(/\\/g, '/'));
+	return `${replaceIllegalChars(parsed.dir)}/${replaceIllegalChars(parsed.name)}${parsed.ext}`
+		.split('/')
+		.filter((segment) => !['', '.', '..'].includes(segment.trim()))
+		.join('/');
 }
 
 export async function mkMDDir(app: App, mdPath: string): Promise<void> {

@@ -1,7 +1,7 @@
-import { copyFileSync, existsSync, mkdirSync } from 'fs';
 import { normalizePath } from 'obsidian';
 import { moment } from '../moment';
 import path from 'path';
+import { copyAnnotationImage } from '../helpers';
 import type { FormattedAnnotation, ZoteroAnnotation, ZoteroAttachment, ZoteroTag } from './data';
 
 function hexToHSL(str: string): { h: number; s: number; l: number } {
@@ -62,7 +62,8 @@ export function getLocalURI(
 	let url = /group/.test(uri)
 		? uri.replace('http://zotero.org', prefix)
 		: `${prefix}/library/items/${itemId}`;
-	if (params) url += `?${new URLSearchParams(params as Record<string, string>)}`;
+	const query = Object.entries(params ?? {}).filter((p): p is [string, string] => !!p[1]);
+	if (query.length) url += `?${new URLSearchParams(query)}`;
 	return url;
 }
 
@@ -72,7 +73,8 @@ export function convertNativeAnnotation(
 	imageOutputPath: string,
 	imageRelativePath: string,
 	imageBaseName: string,
-	copy = false,
+	/** Vault to copy annotation images into; omit to skip copying. */
+	copyToVault?: string,
 	colorLabels?: Record<string, string>,
 ): FormattedAnnotation {
 	const colorCategory = getColorCategory(annotation.annotationColor ?? '#000000');
@@ -87,9 +89,9 @@ export function convertNativeAnnotation(
 		source: 'zotero',
 	};
 
-	if (attachment.path?.endsWith('.pdf')) {
+	if (attachment.uri && attachment.path?.endsWith('.pdf')) {
 		annot.pageLabel = annotation.annotationPageLabel;
-		annot.desktopURI = getLocalURI('open-pdf', attachment.uri!, {
+		annot.desktopURI = getLocalURI('open-pdf', attachment.uri, {
 			page: annotation.annotationPageLabel,
 			annotation: annotation.key,
 		});
@@ -123,15 +125,8 @@ export function convertNativeAnnotation(
 
 		const imagePath = path.join(imageOutputPath, builtName);
 
-		if (copy) {
-			if (!existsSync(imageOutputPath)) mkdirSync(imageOutputPath, { recursive: true });
-			let input = path.join(parsed.dir, `${annotation.key}${parsed.ext}`);
-			if (!existsSync(input)) input = annotation.annotationImagePath;
-			try {
-				copyFileSync(input, imagePath);
-			} catch (e) {
-				console.error('Could not copy annotation image:', e);
-			}
+		if (copyToVault) {
+			copyAnnotationImage(copyToVault, annotation.annotationImagePath, annotation.key, imagePath);
 		}
 
 		annot.imagePath = imagePath;

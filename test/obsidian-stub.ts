@@ -6,11 +6,38 @@
 // given plugin's tested code requires.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-export class Plugin {}
+export class Plugin {
+	commands = new Map<string, string>();
+	data: any = null;
+	saved: any = undefined;
+	constructor(public app: any) {}
+	addCommand(command: { id: string; name: string }) {
+		this.commands.set(command.id, command.name);
+	}
+	removeCommand(id: string) {
+		this.commands.delete(id);
+	}
+	loadData() {
+		return Promise.resolve(this.data);
+	}
+	saveData(data: any) {
+		this.saved = structuredClone(data);
+		return Promise.resolve();
+	}
+}
 export class PluginSettingTab {}
 export class ItemView {}
 export class FileView {}
-export class Modal {}
+export class Modal {
+	contentEl = { createEl: () => undefined, empty: () => undefined };
+	constructor(public app: any) {}
+	open() {
+		(this as any).onOpen?.();
+	}
+	close() {
+		(this as any).onClose?.();
+	}
+}
 export class SuggestModal {}
 export class FuzzySuggestModal {}
 export class Component {}
@@ -22,8 +49,25 @@ export class TAbstractFile {}
 export class WorkspaceLeaf {}
 export class MarkdownView {}
 export class Editor {}
+export class SecretComponent {}
+export class EditorSuggest {}
+export class AbstractInputSuggest {}
 export class Notice {
-	constructor(_message?: string | DocumentFragment, _timeout?: number) {}
+	static messages: string[] = [];
+	constructor(message?: string | DocumentFragment, _timeout?: number) {
+		Notice.messages.push(String(message));
+	}
+}
+
+// Tests replace these with vi.fn() implementations through `obsidianMocks`.
+export const obsidianMocks = {
+	request: (_options: any): Promise<string> => Promise.reject(new Error('request not stubbed')),
+};
+export function request(options: any): Promise<string> {
+	return obsidianMocks.request(options);
+}
+export function htmlToMarkdown(html: string): string {
+	return html.replace(/<[^>]+>/g, '');
 }
 
 export class Setting {
@@ -73,3 +117,14 @@ export function normalizePath(path: string): string {
 }
 export function addIcon(): void {}
 export function setTooltip(): void {}
+
+// Enough of moment() for date-only strings and timestamps.
+export function moment(value?: any) {
+	const date = value === undefined ? new Date() : new Date(value);
+	return {
+		valueOf: () => date.valueOf(),
+		toISOString: () => date.toISOString(),
+		format: () => date.toISOString().slice(0, 10),
+	};
+}
+moment.isMoment = (value: any) => typeof value?.toISOString === 'function';

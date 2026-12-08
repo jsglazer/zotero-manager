@@ -1,14 +1,17 @@
-import { EditableFileView, Notice, Plugin, TFile } from 'obsidian';
-import { DatabaseWithPort, DEFAULT_SETTINGS, ZoteroManagerSettings } from './types';
-import { detectMode, isBBTRunning, warnNoConnection } from './zotero/connection';
+import { Editor, EditableFileView, Notice, Plugin, TFile } from 'obsidian';
 import {
-	getAllCiteKeysForSuggest,
-	getCAYW,
-	getCAYWJSON,
-	getCiteKeyFromAny,
-	getCiteKeys,
-} from './zotero/cayw';
+	CitationFormat,
+	Connection,
+	DatabaseWithPort,
+	DEFAULT_SETTINGS,
+	ExportFormat,
+	WebAPIConfig,
+	ZoteroManagerSettings,
+} from './types';
+import { connect, isBBTRunning, warnNoConnection } from './zotero/connection';
+import { getCAYW, getCAYWJSON, getCiteKeyFromAny } from './zotero/cayw';
 import {
+	getAllCiteKeys,
 	getAttachmentsFromCiteKey,
 	getBibFromCiteKeys,
 	getBibLaTeXFromCiteKeys,
@@ -16,28 +19,58 @@ import {
 	getItemJSONFromCiteKeys,
 } from './zotero/jsonRPC';
 import { getLocalURI } from './zotero/annotations';
+import { getWebCitation, getWebItemLink } from './zotero/webAPI';
 import { renderCiteTemplate, exportToMarkdown } from './export/export';
 import { noteExportPrompt, insertNotesIntoCurrentDoc, filesFromNotes } from './export/exportNotes';
+import { ensureFormatIds } from './formats';
 import { ZoteroManagerSettingsTab } from './settings/settings';
 import { CiteSuggest } from './ui/CiteSuggest';
+import { pickWebItem } from './ui/WebSearchModal';
 import { DataExplorerView, DATA_EXPLORER_VIEW } from './ui/DataExplorerView';
 import { DataviewIntegration } from './dataview';
 import type { ZoteroManagerAPI } from './api';
 
-const CMD_PREFIX = 'zotero-manager:';
 const CITE_CMD_PREFIX = 'zm-cite-';
 const EXPORT_CMD_PREFIX = 'zm-export-';
+const WEB_API_SECRET_ID = 'zotero-manager-web-api-key';
 
 export default class ZoteroManager extends Plugin {
 	settings!: ZoteroManagerSettings;
 	dataview!: DataviewIntegration;
 	api!: ZoteroManagerAPI;
 	private citeSuggest!: CiteSuggest;
-	private registeredCiteCommandIds = new Set<string>();
-	private registeredExportCommandIds = new Set<string>();
+	// Format commands currently registered: command ID → command name
+	private formatCommands = new Map<string, string>();
 
 	private db(): DatabaseWithPort {
 		return { database: this.settings.database, port: this.settings.port };
+	}
+
+	// Web API credentials, or null unless both the key and the library ID are set.
+	webConfig(): WebAPIConfig | null {
+		const { webApiSecretId, webApiUserId } = this.settings;
+		const libraryId = webApiUserId?.trim();
+		const apiKey = webApiSecretId ? this.app.secretStorage.getSecret(webApiSecretId) : null;
+		return apiKey && libraryId ? { apiKey, libraryId } : null;
+	}
+
+	// Better BibTeX if it is running, else the Web API. Warns and returns null if
+	// neither is available.
+	async connect(): Promise<Connection | null> {
+		const connection = await connect(this.db(), this.webConfig());
+		if (!connection) warnNoConnection();
+		return connection;
+	}
+
+	// Runs a command against Zotero, reporting anything it throws.
+	private async withConnection(run: (connection: Connection) => Promise<void>) {
+		try {
+			const connection = await this.connect();
+			if (connection) await run(connection);
+		} catch (e) {
+			console.error(e);
+			new Notice(`Zotero Manager: ${(e as Error).message}`, 10000);
+		}
 	}
 
 	async onload() {
@@ -52,7 +85,7 @@ export default class ZoteroManager extends Plugin {
 			getItemJSON: (keys, libraryID) => getItemJSONFromCiteKeys(keys, this.db(), libraryID),
 			getCSLJSON: (keys, libraryID) => getCSLJSONFromCiteKeys(keys, this.db(), libraryID),
 			getBibLaTeX: (keys, libraryID) => getBibLaTeXFromCiteKeys(keys, this.db(), libraryID),
-			getAllCiteKeys: (force) => getAllCiteKeysForSuggest(this.db(), force),
+			getAllCiteKeys: (force) => getAllCiteKeys(this.db(), force),
 		};
 
 		this.addSettingTab(new ZoteroManagerSettingsTab(this.app, this));
@@ -65,59 +98,43 @@ export default class ZoteroManager extends Plugin {
 		this.dataview = new DataviewIntegration(this);
 		this.app.workspace.onLayoutReady(() => this.dataview.setup());
 
-		// Register configured citation commands
-		for (const fmt of this.settings.citeFormats) {
-			this._registerCiteCommand(fmt);
-		}
-
-		// Register configured export commands
-		for (const fmt of this.settings.exportFormats) {
-			this._registerExportCommand(fmt);
-		}
+		this.reconcileCommands();
 
 		// Built-in commands
 		this.addCommand({
 			id: 'zm-insert-notes',
 			name: 'Insert notes into current document',
-			editorCallback: async (editor) => {
-				const db = this.db();
-				const mode = await detectMode(db, this.settings.webApiKey);
-				if (mode === 'none') {
-					warnNoConnection();
-					return;
-				}
-				const notes = await noteExportPrompt(
-					db,
-					this.app.workspace.getActiveFile()?.parent?.path,
-					this.settings.colorLabels,
-				);
-				if (notes) insertNotesIntoCurrentDoc(editor, notes);
-			},
+			editorCallback: (editor) =>
+				this.withConnection(async (connection) => {
+					const notes = await noteExportPrompt(
+						this.app,
+						connection,
+						this.app.workspace.getActiveFile()?.parent?.path,
+						this.settings.colorLabels,
+					);
+					if (notes) insertNotesIntoCurrentDoc(editor, notes);
+				}),
 		});
 
 		this.addCommand({
 			id: 'zm-import-notes',
 			name: 'Import notes',
-			callback: async () => {
-				const db = this.db();
-				const mode = await detectMode(db, this.settings.webApiKey);
-				if (mode === 'none') {
-					warnNoConnection();
-					return;
-				}
-				const notes = await noteExportPrompt(
-					db,
-					this.settings.noteImportFolder,
-					this.settings.colorLabels,
-				);
-				if (notes) {
+			callback: () =>
+				this.withConnection(async (connection) => {
+					const notes = await noteExportPrompt(
+						this.app,
+						connection,
+						this.settings.noteImportFolder,
+						this.settings.colorLabels,
+						true,
+					);
+					if (!notes) return;
 					const imported = await filesFromNotes(this.app, this.settings.noteImportFolder, notes);
 					for (const { path, citekey } of imported) {
 						this.dataview.injectForImportedNote(path, citekey);
 					}
 					await this.openNotes(imported.map((i) => i.path));
-				}
-			},
+				}),
 		});
 
 		this.addCommand({
@@ -135,137 +152,125 @@ export default class ZoteroManager extends Plugin {
 		this.addCommand({
 			id: 'zm-create-zotero-link',
 			name: 'Create Zotero link',
-			editorCallback: async (editor) => {
-				const db = this.db();
-				const mode = await detectMode(db, this.settings.webApiKey);
-				if (mode === 'none') {
-					warnNoConnection();
-					return;
-				}
-
-				const items = await getCAYWJSON(db);
-				if (!items?.length) return;
-
-				const links: string[] = [];
-				for (const item of items) {
-					// Prefer opening the item's PDF directly in the reader; fall back to
-					// just selecting the item in the library if it has no PDF attachment.
-					let link: string | null = null;
-					const citeKey = getCiteKeyFromAny(item);
-					if (citeKey) {
-						const attachments = await getAttachmentsFromCiteKey(citeKey, db);
-						const pdf = attachments?.find((a) => a.path?.endsWith('.pdf'));
-						link = pdf?.open ?? (pdf?.uri ? getLocalURI('open-pdf', pdf.uri) : null);
+			editorCallback: (editor) =>
+				this.withConnection(async (connection) => {
+					const links = await this.pickItemLinks(connection);
+					if (!links) return;
+					if (!links.length) {
+						new Notice('Could not build a Zotero link for the selected item');
+						return;
 					}
-					if (!link) {
-						link = item.select ?? (item.uri ? getLocalURI('select', item.uri) : null);
-					}
-					if (link) links.push(link);
-				}
-
-				if (!links.length) {
-					new Notice('Could not build a Zotero link for the selected item');
-					return;
-				}
-
-				const insertion = links.map((link) => `[Open in Zotero](${link})`).join(' ');
-				editor.replaceSelection(insertion);
-			},
+					editor.replaceSelection(links.map((link) => `[Open in Zotero](${link})`).join(' '));
+				}),
 		});
 	}
 
-	onunload() {
-		this.app.workspace.detachLeavesOfType(DATA_EXPLORER_VIEW);
+	// Links to the items the user picks; null if the picker was cancelled.
+	private async pickItemLinks(connection: Connection): Promise<string[] | null> {
+		if (connection.mode === 'webapi') {
+			const item = await pickWebItem(this.app, connection.web);
+			return item && [await getWebItemLink(item, connection.web)];
+		}
+
+		const items = await getCAYWJSON(connection.db);
+		if (!items?.length) return null;
+
+		const links: string[] = [];
+		for (const item of items) {
+			// Prefer opening the item's PDF directly in the reader; fall back to
+			// just selecting the item in the library if it has no PDF attachment.
+			let link: string | undefined;
+			const citeKey = getCiteKeyFromAny(item);
+			if (citeKey) {
+				const attachments = await getAttachmentsFromCiteKey(citeKey, connection.db);
+				const pdf = attachments?.find((a) => a.path?.endsWith('.pdf'));
+				link = pdf?.open ?? (pdf?.uri ? getLocalURI('open-pdf', pdf.uri) : undefined);
+			}
+			link ??= item.select ?? (item.uri ? getLocalURI('select', item.uri) : undefined);
+			if (link) links.push(link);
+		}
+		return links;
 	}
 
-	// ── Dynamic command registration ──────────────────────────────────────────
+	// ── Format commands ───────────────────────────────────────────────────────
 
-	private _registerCiteCommand(format: import('./types').CitationFormat) {
-		const id = `${CITE_CMD_PREFIX}${format.name}`;
-		if (this.registeredCiteCommandIds.has(id)) return;
-		this.addCommand({
-			id,
-			name: `Insert citation: ${format.name}`,
-			editorCallback: async (editor) => {
-				const db = this.db();
-				const mode = await detectMode(db, this.settings.webApiKey);
-				if (mode === 'none') {
-					warnNoConnection();
-					return;
-				}
-
-				// Re-read format from current settings so name/template changes are picked up
-				const current = this.settings.citeFormats.find((f) => f.name === format.name) ?? format;
-				const result: string | null =
-					current.format === 'template' && current.template?.trim()
-						? await renderCiteTemplate(this.app, { database: db, format: current })
-						: await getCAYW(current, db);
-				if (typeof result === 'string') {
-					editor.replaceSelection(result);
-					await this.dataview.injectForActiveFile();
-				}
-			},
+	private async insertCitation(editor: Editor, format: CitationFormat) {
+		await this.withConnection(async (connection) => {
+			let result: string | null;
+			if (format.format === 'template' && format.template?.trim()) {
+				result = await renderCiteTemplate(this.app, { connection, format });
+			} else if (connection.mode === 'bbt') {
+				result = await getCAYW(format, connection.db);
+			} else {
+				const item = await pickWebItem(this.app, connection.web);
+				result = item && (await getWebCitation(item, format, connection.web));
+			}
+			if (result === null) return;
+			editor.replaceSelection(result);
+			await this.dataview.injectForActiveFile();
 		});
-		this.registeredCiteCommandIds.add(id);
 	}
 
-	private _registerExportCommand(format: import('./types').ExportFormat) {
-		const id = `${EXPORT_CMD_PREFIX}${format.name}`;
-		if (this.registeredExportCommandIds.has(id)) return;
-		this.addCommand({
-			id,
-			name: `Export to Markdown: ${format.name}`,
-			callback: async () => {
-				const db = this.db();
-				const mode = await detectMode(db, this.settings.webApiKey);
-				if (mode === 'none') {
-					warnNoConnection();
-					return;
-				}
-
-				const current = this.settings.exportFormats.find((f) => f.name === format.name) ?? format;
-				const paths = await exportToMarkdown(this.app, {
-					settings: this.settings,
-					database: db,
-					exportFormat: current,
-				});
-				await this.openNotes(paths);
-			},
+	private async exportWithFormat(exportFormat: ExportFormat) {
+		await this.withConnection(async (connection) => {
+			const paths = await exportToMarkdown(this.app, {
+				settings: this.settings,
+				connection,
+				exportFormat,
+			});
+			await this.openNotes(paths);
 		});
-		this.registeredExportCommandIds.add(id);
 	}
 
-	private _removeCommand(fullId: string) {
-		(this.app as any).commands.removeCommand(fullId);
-	}
-
-	// Called from settings whenever formats change — removes stale commands and adds new ones.
+	// Makes the registered commands match the configured formats. Called on load and
+	// whenever settings are saved. Command IDs come from the format's stable ID, so a
+	// rename re-registers the command under the same ID and hotkeys keep working.
 	reconcileCommands() {
-		const currentCiteIds = new Set(
-			this.settings.citeFormats.map((f) => `${CITE_CMD_PREFIX}${f.name}`),
-		);
-		const currentExportIds = new Set(
-			this.settings.exportFormats.map((f) => `${EXPORT_CMD_PREFIX}${f.name}`),
-		);
+		const { citeFormats, exportFormats } = this.settings;
+		const wanted = new Map<
+			string,
+			{ name: string; register: (id: string, name: string) => void }
+		>();
 
-		// Remove stale cite commands
-		for (const id of this.registeredCiteCommandIds) {
-			if (!currentCiteIds.has(id)) {
-				this._removeCommand(`${CMD_PREFIX}${id}`);
-				this.registeredCiteCommandIds.delete(id);
-			}
+		for (const { id: formatId, name } of citeFormats) {
+			wanted.set(`${CITE_CMD_PREFIX}${formatId}`, {
+				name: `Insert citation: ${name}`,
+				register: (id, commandName) =>
+					this.addCommand({
+						id,
+						name: commandName,
+						editorCallback: async (editor) => {
+							const format = this.settings.citeFormats.find((f) => f.id === formatId);
+							if (format) await this.insertCitation(editor, format);
+						},
+					}),
+			});
 		}
-		// Remove stale export commands
-		for (const id of this.registeredExportCommandIds) {
-			if (!currentExportIds.has(id)) {
-				this._removeCommand(`${CMD_PREFIX}${id}`);
-				this.registeredExportCommandIds.delete(id);
-			}
+		for (const { id: formatId, name } of exportFormats) {
+			wanted.set(`${EXPORT_CMD_PREFIX}${formatId}`, {
+				name: `Export to Markdown: ${name}`,
+				register: (id, commandName) =>
+					this.addCommand({
+						id,
+						name: commandName,
+						callback: async () => {
+							const format = this.settings.exportFormats.find((f) => f.id === formatId);
+							if (format) await this.exportWithFormat(format);
+						},
+					}),
+			});
 		}
 
-		// Add any new ones
-		for (const fmt of this.settings.citeFormats) this._registerCiteCommand(fmt);
-		for (const fmt of this.settings.exportFormats) this._registerExportCommand(fmt);
+		for (const [id, name] of [...this.formatCommands]) {
+			if (wanted.get(id)?.name === name) continue;
+			this.removeCommand(id);
+			this.formatCommands.delete(id);
+		}
+		for (const [id, { name, register }] of wanted) {
+			if (this.formatCommands.has(id)) continue;
+			register(id, name);
+			this.formatCommands.set(id, name);
+		}
 	}
 
 	// ── Open notes after import ───────────────────────────────────────────────
@@ -314,7 +319,36 @@ export default class ZoteroManager extends Plugin {
 	// ── Settings ──────────────────────────────────────────────────────────────
 
 	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+		const data = (await this.loadData()) as
+			(Partial<ZoteroManagerSettings> & { webApiKey?: string }) | null;
+		this.settings = Object.assign(structuredClone(DEFAULT_SETTINGS), data);
+
+		const citeIdsAdded = ensureFormatIds(this.settings.citeFormats);
+		const exportIdsAdded = ensureFormatIds(this.settings.exportFormats);
+		const keyMoved = this.moveApiKeyToSecretStorage();
+		if (citeIdsAdded || exportIdsAdded || keyMoved) await this.saveData(this.settings);
+	}
+
+	// Versions before 1.1.19 kept the API key in data.json. The old copy is deleted
+	// only once secret storage returns a key. Returns true if settings changed.
+	private moveApiKeyToSecretStorage(): boolean {
+		const settings = this.settings as ZoteroManagerSettings & { webApiKey?: string };
+		if (settings.webApiKey === undefined) return false;
+		if (settings.webApiKey) {
+			try {
+				const { secretStorage } = this.app;
+				if (!secretStorage.getSecret(WEB_API_SECRET_ID)) {
+					secretStorage.setSecret(WEB_API_SECRET_ID, settings.webApiKey);
+				}
+				if (!secretStorage.getSecret(WEB_API_SECRET_ID)) throw new Error('secret was not stored');
+			} catch (e) {
+				console.error('zotero-manager: could not move the API key to secret storage', e);
+				return false;
+			}
+			settings.webApiSecretId ??= WEB_API_SECRET_ID;
+		}
+		delete settings.webApiKey;
+		return true;
 	}
 
 	async saveSettings() {

@@ -1,15 +1,17 @@
-import { App, Notice, PluginSettingTab, Setting, TextComponent } from 'obsidian';
+import { App, Notice, PluginSettingTab, SecretComponent, Setting, TextComponent } from 'obsidian';
 import type ZoteroManager from '../main';
 import { CitationFormat, DEFAULT_COLOR_LABELS, ExportFormat } from '../types';
 import { isBBTRunning } from '../zotero/connection';
 import { getColorLabelsFromEnhancedNotes } from '../zotero/enhancedNotes';
-import { validateWebApiKey } from '../zotero/webAPI';
+import { newFormatId } from '../formats';
+import { validateWebApi } from '../zotero/webAPI';
 import { FolderSuggest } from '../ui/FolderSuggest';
 import { FileSuggest } from '../ui/FileSuggest';
 
 export class ZoteroManagerSettingsTab extends PluginSettingTab {
 	plugin: ZoteroManager;
 	private colorLabelInputs: Record<string, TextComponent> = {};
+	private commitName: (() => void) | null = null;
 
 	constructor(app: App, plugin: ZoteroManager) {
 		super(app, plugin);
@@ -68,59 +70,58 @@ export class ZoteroManagerSettingsTab extends PluginSettingTab {
 		// ── Web API fallback ────────────────────────────────────────────────────
 		containerEl.createEl('h2', { text: 'Zotero Web API (fallback)' });
 		containerEl.createEl('p', {
-			text: 'Used automatically when Zotero is not running locally.',
+			text: 'Used automatically when Zotero is not running locally. You pick items from a search box in Obsidian; annotation images and related items are not available.',
 			cls: 'setting-item-description',
 		});
 
-		// API key setting with validation badge
 		const apiKeySetting = new Setting(containerEl)
 			.setName('API key')
-			.setDesc('Your Zotero Web API key (from zotero.org/settings/keys).')
-			.addText((t) =>
-				t
-					.setPlaceholder('paste API key here')
-					.setValue(this.plugin.settings.webApiKey ?? '')
-					.onChange(async (v) => {
-						this.plugin.settings.webApiKey = v;
+			.setDesc(
+				"Your Zotero Web API key (from zotero.org/settings/keys). Kept in Obsidian's secret storage on this device, not in the vault.",
+			)
+			.addComponent((el) =>
+				new SecretComponent(this.app, el)
+					.setValue(this.plugin.settings.webApiSecretId ?? '')
+					.onChange(async (id) => {
+						this.plugin.settings.webApiSecretId = id || undefined;
+						resetApiBadge();
 						await this.plugin.saveSettings();
-						await probeAndUpdateBadge();
-					})
+					}),
+			)
+			.addButton((btn) =>
+				btn.setButtonText('Test').onClick(async () => {
+					const web = this.plugin.webConfig();
+					if (!web) {
+						setApiBadge('Key or ID missing', 'unlinked');
+						return;
+					}
+					btn.setDisabled(true);
+					setApiBadge('Checking…', 'checking');
+					const valid = await validateWebApi(web);
+					setApiBadge(valid ? 'Valid' : 'Invalid', valid ? 'linked' : 'unlinked');
+					btn.setDisabled(false);
+				}),
 			);
 
-		const apiBadge = apiKeySetting.controlEl.createEl('span', {
-			text: 'Checking…',
-			cls: 'zm-connection-badge zm-connection-checking',
-		});
-
-		const probeAndUpdateBadge = async () => {
-			const key = this.plugin.settings.webApiKey ?? '';
-			const userId = this.plugin.settings.webApiUserId ?? '';
-			if (!key || !userId) {
-				apiBadge.setText('Unvalidated');
-				apiBadge.className = 'zm-connection-badge zm-connection-unlinked';
-				return;
-			}
-			apiBadge.setText('Checking…');
-			apiBadge.className = 'zm-connection-badge zm-connection-checking';
-			const valid = await validateWebApiKey(key, userId);
-			apiBadge.setText(valid ? 'Valid' : 'Invalid');
-			apiBadge.className = `zm-connection-badge ${valid ? 'zm-connection-linked' : 'zm-connection-unlinked'}`;
+		const apiBadge = apiKeySetting.controlEl.createEl('span');
+		const setApiBadge = (text: string, state: 'checking' | 'linked' | 'unlinked') => {
+			apiBadge.setText(text);
+			apiBadge.className = `zm-connection-badge zm-connection-${state}`;
 		};
-
-		// Probe on settings open
-		void probeAndUpdateBadge();
+		const resetApiBadge = () => setApiBadge('Not tested', 'checking');
+		resetApiBadge();
 
 		new Setting(containerEl)
 			.setName('User / group ID')
-			.setDesc('Your Zotero user ID or group ID.')
+			.setDesc('Your numeric Zotero user ID, or groups/ID for a group library.')
 			.addText((t) =>
 				t
-					.setPlaceholder('e.g. 1234567')
+					.setPlaceholder('e.g. 1234567 or groups/7654321')
 					.setValue(this.plugin.settings.webApiUserId ?? '')
 					.onChange(async (v) => {
 						this.plugin.settings.webApiUserId = v;
+						resetApiBadge();
 						await this.plugin.saveSettings();
-						await probeAndUpdateBadge();
 					})
 			);
 
@@ -141,6 +142,7 @@ export class ZoteroManagerSettingsTab extends PluginSettingTab {
 				.setCta()
 				.onClick(async () => {
 					this.plugin.settings.citeFormats.push({
+						id: newFormatId(),
 						name: `Format ${this.plugin.settings.citeFormats.length + 1}`,
 						format: 'pandoc',
 					});
@@ -166,6 +168,7 @@ export class ZoteroManagerSettingsTab extends PluginSettingTab {
 				.setCta()
 				.onClick(async () => {
 					this.plugin.settings.exportFormats.push({
+						id: newFormatId(),
 						name: `Export ${this.plugin.settings.exportFormats.length + 1}`,
 						outputPathTemplate: '{{citekey}}.md',
 						imageOutputPathTemplate: 'images/{{citekey}}',
@@ -303,20 +306,40 @@ export class ZoteroManagerSettingsTab extends PluginSettingTab {
 		}
 	}
 
-	private renderCiteFormat(el: HTMLElement, fmt: CitationFormat, index: number) {
-		const originalName = fmt.name;
+	// Closing settings can skip the blur event of a focused field
+	hide(): void {
+		this.commitName?.();
+		super.hide();
+	}
 
-		new Setting(el)
-			.setName(`Citation format: ${fmt.name}`)
-			.addText((t) =>
-				t
-					.setPlaceholder('Name')
-					.setValue(fmt.name)
-					.onChange(async (v) => {
-						this.plugin.settings.citeFormats[index].name = v;
-						await this.plugin.saveSettings();
-					})
-			)
+	// Saves a format's name when the field loses focus rather than on every
+	// keystroke, because each save renames the format's command.
+	private bindFormatName(
+		text: TextComponent,
+		fmt: CitationFormat | ExportFormat,
+		heading: Setting,
+		label: string,
+	) {
+		const commit = () => {
+			this.commitName = null;
+			const name = text.getValue().trim();
+			if (!name) text.setValue(fmt.name);
+			if (!name || name === fmt.name) return;
+			fmt.name = name;
+			heading.setName(`${label}: ${name}`);
+			void this.plugin.saveSettings();
+		};
+		text
+			.setPlaceholder('Name')
+			.setValue(fmt.name)
+			.onChange(() => (this.commitName = commit));
+		text.inputEl.addEventListener('blur', commit);
+	}
+
+	private renderCiteFormat(el: HTMLElement, fmt: CitationFormat, index: number) {
+		const heading = new Setting(el).setName(`Citation format: ${fmt.name}`);
+		heading
+			.addText((t) => this.bindFormatName(t, fmt, heading, 'Citation format'))
 			.addDropdown((dd) =>
 				dd
 					.addOption('pandoc', 'Pandoc')
@@ -403,17 +426,9 @@ export class ZoteroManagerSettingsTab extends PluginSettingTab {
 	}
 
 	private renderExportFormat(el: HTMLElement, fmt: ExportFormat, index: number) {
-		new Setting(el)
-			.setName(`Export format: ${fmt.name}`)
-			.addText((t) =>
-				t
-					.setPlaceholder('Name')
-					.setValue(fmt.name)
-					.onChange(async (v) => {
-						this.plugin.settings.exportFormats[index].name = v;
-						await this.plugin.saveSettings();
-					})
-			)
+		const heading = new Setting(el).setName(`Export format: ${fmt.name}`);
+		heading
+			.addText((t) => this.bindFormatName(t, fmt, heading, 'Export format'))
 			.addButton((btn) =>
 				btn
 					.setIcon('trash')

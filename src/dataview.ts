@@ -70,8 +70,20 @@ export class DataviewIntegration {
 		);
 
 		// Initial pass over all existing notes
-		for (const file of this.app.vault.getMarkdownFiles()) {
-			void this.injectForFile(file);
+		void this.injectAll();
+	}
+
+	// Reads the vault a batch at a time, yielding in between, so that startup stays
+	// responsive in large vaults.
+	async injectAll(batchSize = 50) {
+		let unloaded = false;
+		this.plugin.register(() => (unloaded = true));
+
+		const files = this.app.vault.getMarkdownFiles();
+		for (let i = 0; i < files.length && !unloaded; i += batchSize) {
+			const batch = files.slice(i, i + batchSize);
+			await Promise.allSettled(batch.map((file) => this.injectForFile(file)));
+			await new Promise((resolve) => window.setTimeout(resolve, 0));
 		}
 	}
 

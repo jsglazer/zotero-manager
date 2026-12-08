@@ -1,45 +1,95 @@
 import nunjucks from 'nunjucks';
 import { moment } from '../moment';
 
-// ── Persist extension ─────────────────────────────────────────────────────────
-// Blocks marked {% persist "key" %}...{% endpersist %} are preserved on re-import.
+// ── Persist blocks ────────────────────────────────────────────────────────────
+// {% persist "key" %}default{% endpersist %} renders as
+//
+//   %%{persist "key"}%%
+//   default
+//   %%{endpersist}%%
+//
+// On re-export the text between the markers replaces the default.
 
-const PERSIST_START = /\{%-?\s*persist\s+"([^"]+)"\s*-?%\}/g;
-const PERSIST_END = /\{%-?\s*endpersist\s*-?%\}/g;
-const PERSIST_RENDERED_START = /%%\{persist "([^"]+)"\}%%/g;
-const PERSIST_RENDERED_END = /%%\{endpersist\}%%/g;
+interface PersistBlock {
+	key: string;
+	content: string;
+}
 
-export class PersistExtension {
-	static hasPersist(rendered: string): boolean {
-		return PERSIST_RENDERED_START.test(rendered);
+function findPersistBlocks(text: string): PersistBlock[] {
+	const re = /%%\{persist "([^"]+)"\}%%(?:\r?\n)?([\s\S]*?)(?:\r?\n)?%%\{endpersist\}%%/g;
+	return Array.from(text.matchAll(re), (m) => ({ key: m[1], content: m[2] }));
+}
+
+export function hasPersist(rendered: string): boolean {
+	return /%%\{persist "[^"]+"\}%%/.test(rendered);
+}
+
+// Adds the persisted text of an existing note to the template data.
+export function withPersisted<T extends object>(
+	data: T,
+	existingContent: string,
+): T & { _persisted: Record<string, string> } {
+	const persisted = Object.create(null) as Record<string, string>;
+	for (const { key, content } of findPersistBlocks(existingContent)) persisted[key] = content;
+	return { ...data, _persisted: persisted };
+}
+
+// Whether replacing `existing` with `rendered` keeps the user's text: the note has
+// persist blocks with intact markers, and each one's text is in the new version.
+// False when a marker was deleted, a key was reused, or the template dropped a block.
+export function keepsPersistedText(existing: string, rendered: string): boolean {
+	const blocks = findPersistBlocks(existing);
+	const starts = existing.match(/%%\{persist "[^"]+"\}%%/g)?.length ?? 0;
+	const ends = existing.match(/%%\{endpersist\}%%/g)?.length ?? 0;
+	if (!blocks.length || starts !== blocks.length || ends !== blocks.length) return false;
+
+	const kept = findPersistBlocks(rendered);
+	return blocks.every(
+		(b) => !b.content.trim() || kept.some((k) => k.key === b.key && k.content === b.content),
+	);
+}
+
+// The parts of nunjucks' untyped parser API that the tag uses.
+interface NunjucksParser {
+	nextToken(): { value: string };
+	parseSignature(tolerant: null, noParens: boolean): unknown;
+	advanceAfterBlockEnd(name?: string): void;
+	parseUntilBlocks(...names: string[]): unknown;
+}
+interface NunjucksNodes {
+	CallExtension: new (ext: object, method: string, args: unknown, body: unknown[]) => unknown;
+}
+
+class PersistTag implements nunjucks.Extension {
+	tags = ['persist'];
+
+	parse(parser: NunjucksParser, nodes: NunjucksNodes): unknown {
+		const token = parser.nextToken();
+		const args = parser.parseSignature(null, true);
+		parser.advanceAfterBlockEnd(token.value);
+		const body = parser.parseUntilBlocks('endpersist');
+		parser.advanceAfterBlockEnd();
+		return new nodes.CallExtension(this, 'run', args, [body]);
 	}
 
-	static prepareTemplateData(
-		data: Record<string, any>,
-		existingContent: string,
-	): Record<string, any> {
-		if (!existingContent) return data;
-
-		const persisted: Record<string, string> = {};
-		const lines = existingContent.split('\n');
-		let currentKey: string | null = null;
-		const buffer: string[] = [];
-
-		for (const line of lines) {
-			const startMatch = line.match(/%%\{persist "([^"]+)"\}%%/);
-			const endMatch = line.match(/%%\{endpersist\}%%/);
-			if (startMatch) {
-				currentKey = startMatch[1];
-				buffer.length = 0;
-			} else if (endMatch && currentKey) {
-				persisted[currentKey] = buffer.join('\n');
-				currentKey = null;
-			} else if (currentKey !== null) {
-				buffer.push(line);
-			}
+	run(
+		context: { ctx: { _persisted?: Record<string, string> } },
+		rawKey: unknown,
+		body: () => string,
+	): string {
+		if (typeof body !== 'function' || (typeof rawKey !== 'string' && typeof rawKey !== 'number')) {
+			throw new Error('persist needs one key, e.g. {% persist "my-notes" %}');
 		}
-
-		return { ...data, _persisted: persisted };
+		// The key sits inside quotes on one line in the marker
+		const key = String(rawKey).replace(/["\r\n]/g, "'");
+		if (!key) throw new Error('persist needs a non-empty key');
+		const persisted = context.ctx._persisted;
+		const content =
+			persisted?.[key] ??
+			body()
+				.replace(/^[ \t]*\r?\n/, '')
+				.replace(/\r?\n[ \t]*$/, '');
+		return `%%{persist "${key}"}%%\n${content}\n%%{endpersist}%%`;
 	}
 }
 
@@ -52,6 +102,7 @@ class StringLoader extends nunjucks.Loader {
 }
 
 const env = new nunjucks.Environment(new StringLoader(), { autoescape: false });
+env.addExtension('persist', new PersistTag());
 
 // date filter: {{ date | format("YYYY-MM-DD") }}
 env.addFilter('format', (val: any, fmt: string) => {
@@ -88,5 +139,3 @@ export async function renderTemplate(
 		});
 	});
 }
-
-export { env as nunjucksEnv };

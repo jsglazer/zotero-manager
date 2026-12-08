@@ -15,7 +15,7 @@ An Obsidian plugin for querying and importing bibliographic information, PDF ann
 - **Create Zotero link** — turn the citation under your cursor into a clickable **Open in Zotero** link
 - **Data explorer** — sidebar view to inspect the full data object available to your templates
 - **Connection status** — live Linked / Not Linked indicator in settings
-- **Web API fallback** — works without Better BibTeX by falling back to the Zotero Web API
+- **Web API fallback** — when Zotero isn't running, commands search your library through the Zotero Web API instead
 
 ---
 
@@ -27,6 +27,8 @@ An Obsidian plugin for querying and importing bibliographic information, PDF ann
 
 ### Fallback mode
 - A [Zotero Web API key](https://www.zotero.org/settings/keys) and your Zotero user/group ID (configured in plugin settings)
+
+Obsidian 1.11.4 or later is required.
 
 > **Desktop only.** This plugin requires the Obsidian desktop app.
 
@@ -73,14 +75,18 @@ Your numeric user ID appears on the **Settings → Security** page (the same pag
 
 Open **Settings → Zotero Manager → Zotero Web API (fallback)**:
 
-- **API key** — paste the key from Step 1
-- **User / group ID** — enter your numeric user ID from Step 2
+- **API key** — create or select a secret holding the key from Step 1. The key is kept in Obsidian's secret storage on this device, not in the vault, so enter it once on each device. A key saved by a version before 1.1.19 is moved there automatically.
+- **User / group ID** — enter your numeric user ID from Step 2, or `groups/ID` to use a group library
 
 The plugin will automatically use the Web API whenever the local Zotero/BBT connection is unavailable.
 
-A **Valid** (green) / **Invalid** (red) badge appears next to the API key field and updates whenever the key or user ID changes, confirming the credentials work before you use them.
+Click **Test** to check the credentials; the badge next to it shows **Valid** or **Invalid**.
 
-> **Note:** The Web API does not support the Zotero item picker (CAYW). In fallback mode, use the **Insert notes into current document** or **Import notes** commands, which will present an in-Obsidian search modal instead.
+In fallback mode every command that normally opens Zotero's picker opens a search box in Obsidian instead, where you choose one item. Some things differ from the Better BibTeX connection:
+
+- **Cite keys** are available only if Zotero has synced them: as the native citation key field (Zotero 8), or pinned by Better BibTeX in the Extra field. Pandoc, LaTeX, BibLaTeX and template citations, **Import notes** and **Export to Markdown** need one and say so if it is missing.
+- **Annotation images**, **related items** and local attachment paths are not available.
+- **Autocomplete** and the public API use Better BibTeX only. Autocomplete keeps the cite keys it has already loaded.
 
 ### 2. Create citation formats
 
@@ -103,6 +109,8 @@ Each export format becomes an **Export to Markdown: [name]** command. Configure:
 - **Output path template** — where to save the exported note (e.g. `Literature/{{citekey}}.md`)
 - **Image output path** — where to save exported annotation images (e.g. `assets/{{citekey}}`)
 - **CSL style** — optional citation style for the `bibliography` template variable
+
+Paths always stay inside the vault: `..` segments and leading slashes in a rendered path are dropped. Renaming a format keeps its hotkeys.
 
 ### 4. Configure note import
 
@@ -280,13 +288,17 @@ year: {{year}}
 
 ### Persist blocks
 
-Wrap a section in `{% persist "key" %}...{% endpersist %}` to preserve it across re-imports. Useful for notes you add manually to an exported file.
+Exporting an item again rewrites its note from the template. Wrap a section in `{% persist "key" %}...{% endpersist %}` to keep what you write there. Give each block in a note its own key.
 
 ```markdown
 {% persist "my-notes" %}
-Anything written here survives the next re-import.
+Default text for the first export.
 {% endpersist %}
 ```
+
+The exported note marks the section with `%%{persist "my-notes"}%%` and `%%{endpersist}%%`, which reading view hides. Write between the two markers and leave them in place.
+
+If the existing note has no persist blocks, or the text in one would be lost (a marker was deleted, or the template no longer has that key), you are asked before the note is overwritten. Text outside persist blocks is always replaced.
 
 ---
 
@@ -352,7 +364,7 @@ For pandoc or LaTeX, pick the export by its format. `getCSLJSON(keys, libraryID)
 |---------|---------------------------|----------------|
 | PDF annotation extraction | External binary (downloaded from GitHub) | Zotero 6 native API — no binary needed |
 | Zotero Web API fallback | No | Yes |
-| Obsidian API | Outdated (1.1.x) | Current (1.4+) |
+| Obsidian API | Outdated (1.1.x) | Current (1.11.4+) |
 | TypeScript | Loose | Strict |
 | Overwrite protection | None | Confirm modal before overwriting |
 | Cite key autocomplete | Yes | Yes |

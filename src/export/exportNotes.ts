@@ -1,27 +1,20 @@
-import { copyFileSync, existsSync, mkdirSync } from 'fs';
-import {
-	App,
-	Editor,
-	Modal,
-	Notice,
-	Setting,
-	TFile,
-	TFolder,
-	htmlToMarkdown,
-	normalizePath,
-} from 'obsidian';
+import { App, Editor, Notice, TFile, TFolder, htmlToMarkdown, normalizePath } from 'obsidian';
 import path from 'path';
-import { CiteKey, DatabaseWithPort } from '../types';
-import { getVaultRoot } from '../helpers';
-import { convertNativeAnnotation, getColorCategory, getLocalURI } from '../zotero/annotations';
+import { Connection, DatabaseWithPort, WebAPIConfig } from '../types';
+import { copyAnnotationImage, getVaultRoot } from '../helpers';
+import { getColorCategory, getLocalURI } from '../zotero/annotations';
 import { getCiteKeys } from '../zotero/cayw';
 import { getAttachmentsFromCiteKey, getNotesFromCiteKeys } from '../zotero/jsonRPC';
-import { mkMDDir, removeStartingSlash, sanitizeFilePath } from './template.helpers';
+import type { ZoteroAnnotation, ZoteroAttachment } from '../zotero/data';
+import { fetchItemDetails, getSyncedCiteKey, requireCiteKey } from '../zotero/webAPI';
+import { confirmOverwrite } from '../ui/ConfirmModal';
+import { pickWebItem } from '../ui/WebSearchModal';
+import { mkMDDir, sanitizeFilePath } from './template.helpers';
 
 // ── HTML note processing ──────────────────────────────────────────────────────
 
 export async function processZoteroAnnotationNotes(
-	key: string,
+	app: App,
 	noteStr: string,
 	attachments: Record<string, string>,
 	destination?: string,
@@ -41,19 +34,12 @@ export async function processZoteroAnnotationNotes(
 				const imagePath = attachments[json.annotationKey];
 				if (imagePath) {
 					const destPath = await getAvailablePathForAttachments(
+						app,
 						json.annotationKey,
 						path.extname(imagePath).slice(1),
 						destination,
 					);
-					const output = path.parse(path.join(getVaultRoot(app), destPath));
-					if (!existsSync(output.dir)) mkdirSync(output.dir, { recursive: true });
-
-					const parsed2 = path.parse(imagePath);
-					let input = path.join(parsed2.dir, `${json.annotationKey}${parsed2.ext}`);
-					if (!existsSync(input)) input = imagePath;
-					try {
-						copyFileSync(input, path.join(getVaultRoot(app), destPath));
-					} catch (e) {
+					if (!copyAnnotationImage(getVaultRoot(app), imagePath, json.annotationKey, destPath)) {
 						new Notice('Error: unable to copy annotation image from Zotero into your vault', 7000);
 					}
 					annot.src = destPath;
@@ -105,6 +91,7 @@ export async function processZoteroAnnotationNotes(
 }
 
 async function getAvailablePathForAttachments(
+	app: App,
 	base: string,
 	extension: string,
 	destination?: string,
@@ -134,8 +121,8 @@ async function getAvailablePathForAttachments(
 // ── Native annotation formatter ───────────────────────────────────────────────
 
 function formatNativeAnnotation(
-	annot: any,
-	attachment: any,
+	annot: ZoteroAnnotation,
+	attachment: ZoteroAttachment,
 	colorLabels?: Record<string, string>,
 ): string {
 	const colorCategory = getColorCategory(annot.annotationColor ?? '#ffff00');
@@ -185,68 +172,86 @@ function formatNativeAnnotation(
 
 // ── Note export prompt ────────────────────────────────────────────────────────
 
-export async function noteExportPrompt(
-	db: DatabaseWithPort,
-	destination?: string,
-	colorLabels?: Record<string, string>,
-): Promise<Record<string, string> | undefined> {
+interface NoteSource {
+	/** Cite key, or the Zotero item key if the item has none. */
+	key: string;
+	/** Zotero notes, as HTML. */
+	notes: string[];
+	attachments: Array<{ attachment: ZoteroAttachment; annotations: ZoteroAnnotation[] }>;
+}
+
+async function pickBBTNotes(db: DatabaseWithPort): Promise<NoteSource[] | null> {
 	const citeKeys = await getCiteKeys(db);
-	if (!citeKeys.length) return;
+	if (!citeKeys.length) return null;
 
 	const notes = (await getNotesFromCiteKeys(citeKeys, db)) ?? {};
-	const keys = Object.keys(notes);
-
-	// Collect attachments for each cite key (images for note processing + native annotations)
-	const imageMap: Record<string, Record<string, string>> = {};
-	const nativeAnnotsMap: Record<string, string> = {};
-
+	const sources: NoteSource[] = [];
 	for (const ck of citeKeys) {
-		const atts = await getAttachmentsFromCiteKey(ck, db);
-		if (!atts) continue;
+		const attachments = (await getAttachmentsFromCiteKey(ck, db)) ?? [];
+		sources.push({
+			key: ck.key,
+			notes: notes[ck.key] ?? [],
+			attachments: attachments.map((a) => ({ attachment: a, annotations: a.annotations ?? [] })),
+		});
+	}
+	return sources;
+}
 
+async function pickWebNotes(
+	app: App,
+	web: WebAPIConfig,
+	needCiteKey: boolean,
+): Promise<NoteSource[] | null> {
+	const picked = await pickWebItem(app, web);
+	if (!picked) return null;
+	const key = needCiteKey ? requireCiteKey(picked) : (getSyncedCiteKey(picked) ?? picked.key);
+	const { item, annotations } = await fetchItemDetails(picked.key, web);
+	return [
+		{
+			key,
+			notes: (item.notes ?? []).flatMap((n) => n.note ?? []),
+			attachments: Array.from(annotations, ([attachment, a]) => ({ attachment, annotations: a })),
+		},
+	];
+}
+
+// Markdown notes and annotations of the items the user picks, by cite key.
+// `needCiteKey` rejects Web API items without one, for callers that name files
+// after it.
+export async function noteExportPrompt(
+	app: App,
+	connection: Connection,
+	destination?: string,
+	colorLabels?: Record<string, string>,
+	needCiteKey = false,
+): Promise<Record<string, string> | undefined> {
+	const sources =
+		connection.mode === 'bbt'
+			? await pickBBTNotes(connection.db)
+			: await pickWebNotes(app, connection.web, needCiteKey);
+	if (!sources) return;
+
+	const notesMarkdown: Record<string, string> = {};
+	for (const { key, notes, attachments } of sources) {
 		const images: Record<string, string> = {};
-		const annotLines: string[] = [];
-
-		for (const a of atts) {
-			if (!a.annotations?.length) continue;
+		const annotations: string[] = [];
+		for (const a of attachments) {
 			for (const annot of a.annotations) {
 				if (annot.annotationType === 'image' && annot.key) {
 					images[annot.key] = annot.annotationImagePath ?? '';
 				}
-				annotLines.push(formatNativeAnnotation(annot, a, colorLabels));
+				annotations.push(formatNativeAnnotation(annot, a.attachment, colorLabels));
 			}
 		}
 
-		imageMap[ck.key] = images;
-		if (annotLines.length) nativeAnnotsMap[ck.key] = annotLines.join('\n\n');
-	}
-
-	const notesMarkdown: Record<string, string> = {};
-	for (const key of keys) {
 		const parts: string[] = [];
-
-		// Text notes (from Zotero note editor)
-		for (const note of notes[key]) {
+		for (const note of notes) {
 			parts.push(
-				htmlToMarkdown(
-					await processZoteroAnnotationNotes(key, note, imageMap[key] ?? {}, destination),
-				),
+				htmlToMarkdown(await processZoteroAnnotationNotes(app, note, images, destination)),
 			);
 		}
-
-		// Native PDF annotations (highlights, underlines, comments)
-		if (nativeAnnotsMap[key]) {
-			parts.push('## Annotations\n\n' + nativeAnnotsMap[key]);
-		}
-
-		notesMarkdown[key] = parts.filter(Boolean).join('\n\n');
-	}
-
-	// If there were no text notes but there ARE native annotations, still return them
-	for (const ck of citeKeys) {
-		if (!notesMarkdown[ck.key] && nativeAnnotsMap[ck.key]) {
-			notesMarkdown[ck.key] = '## Annotations\n\n' + nativeAnnotsMap[ck.key];
-		}
+		if (annotations.length) parts.push('## Annotations\n\n' + annotations.join('\n\n'));
+		if (parts.length) notesMarkdown[key] = parts.filter(Boolean).join('\n\n');
 	}
 
 	if (!Object.keys(notesMarkdown).length) {
@@ -277,56 +282,17 @@ export async function filesFromNotes(
 	return results;
 }
 
-class ConfirmOverwriteModal extends Modal {
-	private message: string;
-	private resolve: (confirmed: boolean) => void;
-
-	constructor(app: App, filePath: string, resolve: (confirmed: boolean) => void) {
-		super(app);
-		this.message = `"${filePath}" already exists. Overwrite it?`;
-		this.resolve = resolve;
-	}
-
-	onOpen() {
-		this.contentEl.createEl('p', { text: this.message });
-		new Setting(this.contentEl)
-			.addButton((btn) =>
-				btn
-					.setButtonText('Overwrite')
-					.setCta()
-					.onClick(() => {
-						this.resolve(true);
-						this.close();
-					}),
-			)
-			.addButton((btn) =>
-				btn.setButtonText('Cancel').onClick(() => {
-					this.resolve(false);
-					this.close();
-				}),
-			);
-	}
-
-	onClose() {
-		this.contentEl.empty();
-	}
-}
-
-function confirmOverwrite(app: App, filePath: string): Promise<boolean> {
-	return new Promise((resolve) => new ConfirmOverwriteModal(app, filePath, resolve).open());
-}
-
 async function newNoteFile(
 	app: App,
 	folder: string,
 	citeKey: string,
 	content: string,
 ): Promise<TFile | null> {
-	const filePath = normalizePath(sanitizeFilePath(removeStartingSlash(`${folder}/${citeKey}.md`)));
+	const filePath = normalizePath(sanitizeFilePath(`${folder}/${citeKey}.md`));
 	let file = app.vault.getAbstractFileByPath(filePath) as TFile | null;
 	try {
 		if (file) {
-			const confirmed = await confirmOverwrite(app, filePath);
+			const confirmed = await confirmOverwrite(app, `"${filePath}" already exists. Overwrite it?`);
 			if (!confirmed) return null;
 			await app.vault.modify(file, content);
 		} else {

@@ -4,6 +4,8 @@ export type CitationFormatType =
 	'latex' | 'biblatex' | 'pandoc' | 'formatted-citation' | 'formatted-bibliography' | 'template';
 
 export interface CitationFormat {
+	/** Stable command ID; see formats.ts. */
+	id: string;
 	name: string;
 	format: CitationFormatType;
 	command?: string;
@@ -15,6 +17,8 @@ export interface CitationFormat {
 // ── Export formats ────────────────────────────────────────────────────────────
 
 export interface ExportFormat {
+	/** Stable command ID; see formats.ts. */
+	id: string;
 	name: string;
 	outputPathTemplate: string;
 	imageOutputPathTemplate: string;
@@ -32,7 +36,16 @@ export interface DatabaseWithPort {
 	port?: string;
 }
 
-export type ConnectionMode = 'bbt' | 'webapi' | 'none';
+export interface WebAPIConfig {
+	apiKey: string;
+	/** A numeric user ID, or `groups/<id>` for a group library. */
+	libraryId: string;
+}
+
+// Where a command gets its Zotero data: local Better BibTeX, or the Web API
+// when Zotero is not running.
+export type Connection =
+	{ mode: 'bbt'; db: DatabaseWithPort } | { mode: 'webapi'; web: WebAPIConfig };
 
 // ── Settings ──────────────────────────────────────────────────────────────────
 
@@ -44,7 +57,8 @@ export interface ZoteroManagerSettings {
 	database: Database;
 	port?: string;
 	// Web API fallback
-	webApiKey?: string;
+	/** Name of the entry in Obsidian's secret storage that holds the API key. */
+	webApiSecretId?: string;
 	webApiUserId?: string;
 	// Citation
 	citeFormats: CitationFormat[];
@@ -58,10 +72,6 @@ export interface ZoteroManagerSettings {
 	// Annotations
 	shouldConcat: boolean;
 	colorLabels: Record<string, string>;
-	// PDF image extraction settings (retained for compatibility, unused without binary)
-	pdfExportImageDPI: number;
-	pdfExportImageFormat: string;
-	pdfExportImageQuality: number;
 }
 
 export const DEFAULT_COLOR_LABELS: Record<string, string> = {
@@ -85,9 +95,6 @@ export const DEFAULT_SETTINGS: ZoteroManagerSettings = {
 	whichNotesToOpenAfterImport: 'first-imported-note',
 	shouldConcat: false,
 	colorLabels: { ...DEFAULT_COLOR_LABELS },
-	pdfExportImageDPI: 120,
-	pdfExportImageFormat: 'jpg',
-	pdfExportImageQuality: 90,
 };
 
 // ── Shared data structures ────────────────────────────────────────────────────
@@ -105,11 +112,11 @@ export interface CiteKeyExport {
 
 export interface ExportToMarkdownParams {
 	settings: ZoteroManagerSettings;
-	database: DatabaseWithPort;
+	connection: Connection;
 	exportFormat: ExportFormat;
 }
 
 export interface RenderCiteTemplateParams {
-	database: DatabaseWithPort;
+	connection: Connection;
 	format: CitationFormat;
 }

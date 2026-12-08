@@ -1,28 +1,25 @@
-// Serial request queue — prevents concurrent BBT HTTP calls from racing.
-type Resolve = () => void;
+export interface SerialQueue {
+	run<T>(fn: () => Promise<T>): Promise<T>;
+}
 
-const queue: Array<{ id: symbol; resolve: Resolve }> = [];
-let running: symbol | null = null;
+// Runs jobs strictly one at a time, in call order. A failed job rejects for its
+// own caller only. Never call run() from inside a job of the same queue: the
+// inner job would wait for the outer one forever.
+export function createQueue(): SerialQueue {
+	let tail: Promise<unknown> = Promise.resolve();
+	return {
+		run<T>(fn: () => Promise<T>): Promise<T> {
+			const job = tail.then(fn);
+			tail = job.catch(() => undefined);
+			return job;
+		},
+	};
+}
 
-export const ZQueue = {
-	wait(id: symbol): Promise<void> {
-		return new Promise((resolve) => {
-			queue.push({ id, resolve });
-			if (queue.length === 1) this._next();
-		});
-	},
+// JSON-RPC and library-export calls to Better BibTeX.
+export const requestQueue = createQueue();
 
-	end(id: symbol) {
-		if (running === id) {
-			running = null;
-			this._next();
-		}
-	},
-
-	_next() {
-		if (queue.length === 0) return;
-		const item = queue.shift()!;
-		running = item.id;
-		item.resolve();
-	},
-};
+// The Zotero picker (CAYW) blocks until the user chooses an item. It has its own
+// queue so that two pickers never overlap, while an open picker does not stall
+// autocomplete or other plugins using the public API.
+export const pickerQueue = createQueue();

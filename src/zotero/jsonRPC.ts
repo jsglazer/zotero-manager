@@ -3,43 +3,37 @@ import { moment, type Moment } from '../moment';
 import { CiteKey, CiteKeyExport, DatabaseWithPort } from '../types';
 import type { ZoteroAttachment, ZoteroCollection, ZoteroItem } from './data';
 import { padNumber } from '../helpers';
-import { DEFAULT_HEADERS, getBBTBase } from './connection';
-import { ZQueue } from './queue';
+import { DEFAULT_HEADERS, getBBTBase, isBBTRunning } from './connection';
+import { requestQueue } from './queue';
 
 async function rpc<T = unknown>(
 	db: DatabaseWithPort,
 	method: string,
 	params: unknown[] = [],
 ): Promise<T> {
-	const qid = Symbol();
-	await ZQueue.wait(qid);
-	try {
-		const res = await request({
+	const res = await requestQueue.run(() =>
+		request({
 			method: 'POST',
 			url: `${getBBTBase(db)}/json-rpc`,
 			body: JSON.stringify({ jsonrpc: '2.0', method, params }),
 			headers: DEFAULT_HEADERS,
-		});
-		ZQueue.end(qid);
-		const parsed = JSON.parse(res) as { error?: { message?: string }; result: T };
-		if (parsed.error?.message) throw new Error(parsed.error.message);
-		return parsed.result;
-	} catch (e) {
-		ZQueue.end(qid);
-		throw e;
-	}
+		}),
+	);
+	const parsed = JSON.parse(res) as { error?: { message?: string }; result: T };
+	if (parsed.error) throw new Error(parsed.error.message ?? 'Unknown Better BibTeX error');
+	return parsed.result;
 }
 
-// ── Item search ───────────────────────────────────────────────────────────────
-
-export async function execSearch(term: string, db: DatabaseWithPort): Promise<ZoteroItem[] | null> {
-	try {
-		return await rpc<ZoteroItem[]>(db, 'item.search', [term]);
-	} catch (e) {
-		console.error(e);
-		new Notice(`Zotero search error: ${(e as Error).message}`, 10000);
-		return null;
+// Better BibTeX resolves cite keys within one library per call, so a selection
+// that mixes My Library and group items needs one call per library.
+export function groupByLibrary(citeKeys: CiteKey[]): Map<number, CiteKey[]> {
+	const groups = new Map<number, CiteKey[]>();
+	for (const k of citeKeys) {
+		const group = groups.get(k.library);
+		if (group) group.push(k);
+		else groups.set(k.library, [k]);
 	}
+	return groups;
 }
 
 // ── Notes ─────────────────────────────────────────────────────────────────────
@@ -115,11 +109,13 @@ export async function getBibFromCiteKeys(
 			delete params.quickCopy;
 			params.id = cslStyle;
 		}
-		const result = await rpc<string>(db, 'item.bibliography', [
-			citeKeys.map((k) => k.key),
-			params,
-			citeKeys[0].library,
-		]);
+		const parts: string[] = [];
+		for (const [library, keys] of groupByLibrary(citeKeys)) {
+			parts.push(
+				await rpc<string>(db, 'item.bibliography', [keys.map((k) => k.key), params, library]),
+			);
+		}
+		const result = parts.join('\n');
 		if (format === 'html') return result;
 		return htmlToMarkdown(result);
 	} catch (e) {
@@ -170,6 +166,22 @@ export async function getItemJSONFromCiteKeys(
 	}
 }
 
+// Item JSON for cite keys from any mix of libraries. A library that fails has
+// already shown a Notice; the others are still returned.
+export async function getItemJSONAcrossLibraries(
+	citeKeys: CiteKey[],
+	db: DatabaseWithPort,
+): Promise<ZoteroItem[]> {
+	const items: ZoteroItem[] = [];
+	for (const [library, keys] of groupByLibrary(citeKeys)) {
+		for (const item of (await getItemJSONFromCiteKeys(keys, db, library)) ?? []) {
+			item.libraryID ??= library;
+			items.push(item);
+		}
+	}
+	return items;
+}
+
 // Raw text of an item.export with `translator`, or null on failure. Silent:
 // these back the public API, whose callers report errors their own way.
 async function exportCiteKeys(
@@ -215,31 +227,32 @@ export function getBibLaTeXFromCiteKeys(
 	return exportCiteKeys(citeKeys, db, libraryID, BIBLATEX_TRANSLATOR);
 }
 
-export async function getIssueDateFromCiteKey(
-	citeKey: CiteKey,
+// CSL records for the given cite keys, looked up with cslKey(). One request per
+// library, however many items there are.
+export async function getCSLByCiteKey(
+	citeKeys: CiteKey[],
 	db: DatabaseWithPort,
-): Promise<Moment | null> {
-	try {
-		const result = await rpc<string | unknown[]>(db, 'item.export', [
-			[citeKey.key],
-			CSL_JSON_TRANSLATOR,
-			citeKey.library,
-		]);
-		const items = (
-			Array.isArray(result) ? JSON.parse(result[2] as string) : JSON.parse(result)
-		) as ZoteroItem[];
-
-		for (const item of items) {
-			const parts = item.issued?.['date-parts']?.[0];
-			if (!parts?.length) continue;
-			const [y, m, d] = parts;
-			return moment(`${y}-${m ? padNumber(m) : '01'}-${d ? padNumber(d) : '01'}`, 'YYYY-MM-DD');
+): Promise<Map<string, ZoteroItem>> {
+	const records = new Map<string, ZoteroItem>();
+	for (const [library, keys] of groupByLibrary(citeKeys)) {
+		const items = (await getCSLJSONFromCiteKeys(keys, db, library)) as ZoteroItem[] | null;
+		for (const item of items ?? []) {
+			const key = item['citation-key'] ?? item.id;
+			if (typeof key === 'string') records.set(cslKey({ key, library }), item);
 		}
-		return null;
-	} catch (e) {
-		console.error(e);
-		return null;
 	}
+	return records;
+}
+
+export function cslKey(citeKey: CiteKey): string {
+	return `${citeKey.library}:${citeKey.key}`;
+}
+
+// First day covered by a CSL `issued` date, or null if it has no parsed parts.
+export function issuedToMoment(item: ZoteroItem | undefined): Moment | null {
+	const [y, m, d] = item?.issued?.['date-parts']?.[0] ?? [];
+	if (!y) return null;
+	return moment(`${y}-${m ? padNumber(m) : '01'}-${d ? padNumber(d) : '01'}`, 'YYYY-MM-DD');
 }
 
 // ── Cite-key export (all keys in a library) ───────────────────────────────────
@@ -255,57 +268,78 @@ export async function getUserGroups(
 	}
 }
 
-export async function getCiteKeyExport(
+async function exportLibraryCiteKeys(
 	db: DatabaseWithPort,
-	groupId: string,
-	groupName: string,
-): Promise<CiteKeyExport[] | null> {
-	const qid = Symbol();
-	try {
-		await ZQueue.wait(qid);
-		const res = await request({
+	libraryID: number | string,
+	name: string,
+): Promise<CiteKeyExport[]> {
+	const res = await requestQueue.run(() =>
+		request({
 			method: 'GET',
-			url: `${getBBTBase(db)}/export/library?/${groupId}/${groupName}.${CSL_JSON_TRANSLATOR}`,
+			url: `${getBBTBase(db)}/export/library?/${encodeURIComponent(libraryID)}/${encodeURIComponent(name)}.${CSL_JSON_TRANSLATOR}`,
 			headers: DEFAULT_HEADERS,
-		});
-		ZQueue.end(qid);
-		const entries: unknown = JSON.parse(res);
-		if (!Array.isArray(entries)) return null;
-		return (entries as Array<{ 'citation-key'?: string; title?: string }>)
-			.map((e): CiteKeyExport | null => {
-				const citekey = e['citation-key'];
-				const title = e['title'];
-				if (!citekey || !title) return null;
-				return { libraryID: Number(groupId), citekey, title };
-			})
-			.filter((k): k is CiteKeyExport => k !== null);
-	} catch (e) {
-		ZQueue.end(qid);
-		return null;
-	}
+		}),
+	);
+	const entries: unknown = JSON.parse(res);
+	if (!Array.isArray(entries)) return [];
+	return (entries as Array<{ 'citation-key'?: string; title?: string }>).flatMap((e) =>
+		e['citation-key'] && e.title
+			? [{ libraryID: Number(libraryID), citekey: e['citation-key'], title: e.title }]
+			: [],
+	);
 }
 
-let cachedAllKeys: CiteKeyExport[] = [];
-let lastAllKeysCheck = 0;
+let cachedKeys: CiteKeyExport[] = [];
+let lastFetch = 0;
+let cachedBase = '';
+let pending: { base: string; promise: Promise<CiteKeyExport[]> } | null = null;
 
-export async function getAllCiteKeys(
-	db: DatabaseWithPort,
-	force = false,
-): Promise<{ citekeys: CiteKeyExport[]; fromCache: boolean }> {
-	if (!force && cachedAllKeys.length && Date.now() - lastAllKeysCheck < 60_000) {
-		return { citekeys: cachedAllKeys, fromCache: true };
+// Every cite key in every library, cached for 60 seconds. Concurrent callers share
+// one fetch. If Zotero can't be reached, returns the last known keys.
+export function getAllCiteKeys(db: DatabaseWithPort, force = false): Promise<CiteKeyExport[]> {
+	const base = getBBTBase(db);
+	if (base !== cachedBase) {
+		cachedBase = base;
+		cachedKeys = [];
 	}
+	if (!force && cachedKeys.length && Date.now() - lastFetch < 60_000) {
+		return Promise.resolve(cachedKeys);
+	}
+	if (pending?.base === base) return pending.promise;
+
+	const promise = fetchAllCiteKeys(db).then((keys) => {
+		if (base !== cachedBase) return keys ?? [];
+		if (keys) {
+			cachedKeys = keys;
+			lastFetch = Date.now();
+		}
+		return cachedKeys;
+	});
+	const entry = { base, promise };
+	pending = entry;
+	void promise.finally(() => {
+		if (pending === entry) pending = null;
+	});
+	return promise;
+}
+
+// null if Zotero is unreachable or no library could be read.
+async function fetchAllCiteKeys(db: DatabaseWithPort): Promise<CiteKeyExport[] | null> {
+	if (!(await isBBTRunning(db, true))) return null;
 	const groups = await getUserGroups(db);
-	if (!groups) return { citekeys: cachedAllKeys, fromCache: true };
+	if (!groups) return null;
 
 	const all: CiteKeyExport[] = [];
+	let succeeded = false;
 	for (const g of groups) {
-		const keys = await getCiteKeyExport(db, String(g.id), g.name);
-		if (keys) all.push(...keys);
+		try {
+			all.push(...(await exportLibraryCiteKeys(db, g.id, g.name)));
+			succeeded = true;
+		} catch (e) {
+			console.error(`zotero-manager: could not read cite keys from "${g.name}"`, e);
+		}
 	}
-	cachedAllKeys = all;
-	lastAllKeysCheck = Date.now();
-	return { citekeys: all, fromCache: false };
+	return succeeded ? all : null;
 }
 
 // ── Relations ─────────────────────────────────────────────────────────────────

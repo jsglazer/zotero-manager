@@ -1,5 +1,5 @@
 import { Notice, request } from 'obsidian';
-import { Database, DatabaseWithPort, ConnectionMode } from '../types';
+import { Connection, Database, DatabaseWithPort, WebAPIConfig } from '../types';
 
 export const DEFAULT_HEADERS = {
 	'Content-Type': 'application/json',
@@ -20,51 +20,54 @@ export function getBBTBase(db: DatabaseWithPort): string {
 
 // ── BBT connectivity probe ────────────────────────────────────────────────────
 
-let cachedBBTRunning = false;
-let lastBBTCheck = 0;
+// Base URL that last answered, and when. Only successes are cached.
+let lastReady = { base: '', at: 0 };
 
-export async function isBBTRunning(db: DatabaseWithPort, silent = false): Promise<boolean> {
-	if (cachedBBTRunning && Date.now() - lastBBTCheck < 30_000) {
-		return cachedBBTRunning;
-	}
-
+async function probe(db: DatabaseWithPort): Promise<boolean> {
+	const base = getBBTBase(db);
+	let ready = false;
 	try {
 		const res = await request({
 			method: 'GET',
-			url: `${getBBTBase(db)}/cayw?probe=true`,
+			url: `${base}/cayw?probe=true`,
 			headers: DEFAULT_HEADERS,
 		});
-		cachedBBTRunning = res === 'ready';
-		lastBBTCheck = Date.now();
-		return cachedBBTRunning;
+		ready = res === 'ready';
 	} catch {
-		cachedBBTRunning = false;
-		lastBBTCheck = Date.now();
-		if (!silent) {
-			new Notice(
-				'Cannot connect to Zotero. Please ensure it is running and the Better BibTeX plugin is installed.',
-				10000,
-			);
-		}
-		return false;
+		/* not running */
 	}
+	lastReady = ready ? { base, at: Date.now() } : { base: '', at: 0 };
+	return ready;
 }
 
-// ── Mode detection ────────────────────────────────────────────────────────────
+export async function isBBTRunning(db: DatabaseWithPort, silent = false): Promise<boolean> {
+	if (lastReady.base === getBBTBase(db) && Date.now() - lastReady.at < 30_000) return true;
+	if (await probe(db)) return true;
+	if (!silent) {
+		new Notice(
+			'Cannot connect to Zotero. Please ensure it is running and the Better BibTeX plugin is installed.',
+			10000,
+		);
+	}
+	return false;
+}
 
-export async function detectMode(
+// ── Connection selection ──────────────────────────────────────────────────────
+
+// Always probes afresh: a cached "running" would keep commands on Better BibTeX
+// for up to 30 seconds after Zotero closes.
+export async function connect(
 	db: DatabaseWithPort,
-	webApiKey?: string,
-): Promise<ConnectionMode> {
-	if (await isBBTRunning(db, true)) return 'bbt';
-	if (webApiKey) return 'webapi';
-	return 'none';
+	web: WebAPIConfig | null,
+): Promise<Connection | null> {
+	if (await probe(db)) return { mode: 'bbt', db };
+	return web ? { mode: 'webapi', web } : null;
 }
 
 export function warnNoConnection() {
 	new Notice(
 		'Zotero Manager: Cannot connect to Zotero.\n' +
-			'Either start Zotero with Better BibTeX, or configure a Zotero Web API key in settings.',
+			'Either start Zotero with Better BibTeX, or configure the Zotero Web API in settings.',
 		10000,
 	);
 }
