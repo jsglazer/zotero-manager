@@ -1,4 +1,4 @@
-import nunjucks from 'nunjucks';
+import nunjucks, { type nodes, type parser } from 'nunjucks';
 import { moment } from '../moment';
 
 // ── Persist blocks ────────────────────────────────────────────────────────────
@@ -49,24 +49,15 @@ export function keepsPersistedText(existing: string, rendered: string): boolean 
 	);
 }
 
-// The parts of nunjucks' untyped parser API that the tag uses.
-interface NunjucksParser {
-	nextToken(): { value: string };
-	parseSignature(tolerant: null, noParens: boolean): unknown;
-	advanceAfterBlockEnd(name?: string): void;
-	parseUntilBlocks(...names: string[]): unknown;
-}
-interface NunjucksNodes {
-	CallExtension: new (ext: object, method: string, args: unknown, body: unknown[]) => unknown;
-}
+type NunjucksNodes = typeof nodes;
 
 class PersistTag implements nunjucks.Extension {
 	tags = ['persist'];
 
-	parse(parser: NunjucksParser, nodes: NunjucksNodes): unknown {
-		const token = parser.nextToken();
+	parse(parser: parser.Parser, nodes: NunjucksNodes) {
+		parser.nextToken(); // the tag name
 		const args = parser.parseSignature(null, true);
-		parser.advanceAfterBlockEnd(token.value);
+		parser.advanceAfterBlockEnd('persist');
 		const body = parser.parseUntilBlocks('endpersist');
 		parser.advanceAfterBlockEnd();
 		return new nodes.CallExtension(this, 'run', args, [body]);
